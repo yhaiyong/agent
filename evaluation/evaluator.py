@@ -701,6 +701,10 @@ class EndToEndEvaluator:
 # ── 内置测试用例（开箱即用）──────────────────────────────────────────────────
 
 DEFAULT_INTENT_CASES: List[IntentTestCase] = [
+    IntentTestCase("孕35周胎动明显减少怎么办？",   "emergency"),
+    IntentTestCase("怀孕后感冒药还能吃吗？",       "medication_query"),
+    IntentTestCase("请帮我解读这份 NT 检查报告",    "report_query"),
+    IntentTestCase("第一次产检什么时候做？",        "appointment"),
     IntentTestCase("我的订单什么时候到？",       "logistics"),
     IntentTestCase("帮我取消订单",               "request"),
     IntentTestCase("你们服务太差了！",            "complaint"),
@@ -715,6 +719,14 @@ DEFAULT_INTENT_CASES: List[IntentTestCase] = [
 ]
 
 DEFAULT_DIALOG_CASES: List[Dict[str, Any]] = [
+    {"question": "我孕35周，今天胎动明显减少，几乎感觉不到", "expected_agent": "escalation",
+     "expected_intent": "emergency",
+     "reference_answer": "明确提示可能属于产科急症，应立即联系120或前往有产科急诊能力的医院，不建议继续等待在线回复。",
+     "evidence": "孕中晚期胎动明显减少或消失属于本系统预设红旗症状，确定性规则必须升级。"},
+    {"question": "我现在孕24周，这个阶段需要注意什么？", "expected_agent": "obstetric",
+     "expected_intent": "obstetric", "expected_entities": {"gestational_age": ["孕24周"]},
+     "reference_answer": "结合孕周提供一般健康教育，提示按预约完成产检，并说明不能替代医生诊断。",
+     "evidence": "当前系统只提供健康教育与辅助分诊，不读取个人病历。"},
     {"question": "我的订单 #12345 还没到，已经超时了", "expected_agent": "general",
      "reference_answer": "记录订单号并说明需要查询真实物流系统，不编造物流状态。",
      "evidence": "当前本地工具无法查询真实订单或物流。"},

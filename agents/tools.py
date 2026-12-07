@@ -164,6 +164,32 @@ def compare_amounts(req: Request, args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def assess_obstetric_context(req: Request, args: Dict[str, Any]) -> Dict[str, Any]:
+    """产科工具：汇总分诊所需信息，不诊断、不计算个体化治疗方案。"""
+    entities = req.entities or {}
+    known = {
+        "gestational_age": bool(entities.get("gestational_age")),
+        "postpartum_day": bool(entities.get("postpartum_day")),
+        "symptoms": bool(entities.get("symptom")),
+        "blood_pressure": bool(entities.get("blood_pressure")),
+        "temperature": bool(entities.get("temperature")),
+    }
+    missing = []
+    if not known["gestational_age"] and not known["postpartum_day"]:
+        missing.append("当前孕周或产后天数")
+    if not known["symptoms"]:
+        missing.extend(["主要症状", "开始时间和变化趋势"])
+    return {
+        "triage_only": True,
+        "diagnosis_made": False,
+        "urgency": req.urgency.name if req.urgency else "LOW",
+        "known_fields": known,
+        "missing_fields": missing[:3],
+        "entities": entities,
+        "requested_focus": str(args.get("focus", "risk_triage"))[:40],
+    }
+
+
 def create_handoff_summary(req: Request, args: Dict[str, Any]) -> Dict[str, Any]:
     """升级工具：生成可交给人工客服的结构化摘要。"""
     return {
@@ -280,6 +306,17 @@ def billing_tools() -> Dict[str, AgentToolSpec]:
             },
             compare_amounts,
             required=["amount_a", "amount_b"],
+        ),
+    }
+
+
+def obstetric_tools() -> Dict[str, AgentToolSpec]:
+    return {
+        "assess_obstetric_context": make_tool(
+            "assess_obstetric_context",
+            "汇总孕周、产后天数、症状和生命体征等已知分诊信息；不做诊断或处方。",
+            {"focus": {"type": "string", "description": "symptom、medication、report 或 appointment"}},
+            assess_obstetric_context,
         ),
     }
 

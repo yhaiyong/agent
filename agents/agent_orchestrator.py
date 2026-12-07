@@ -36,6 +36,7 @@ from agents.tools import (
     billing_tools,
     escalation_tools,
     general_tools,
+    obstetric_tools,
     technical_tools,
 )
 from core.intent_recognizer import IntentCategory, IntentRecognizer, UrgencyLevel
@@ -50,6 +51,7 @@ class AgentType(Enum):
     GENERAL   = "general"    # 通用客服
     TECHNICAL = "technical"  # 技术支持
     BILLING   = "billing"    # 账单/退款
+    OBSTETRIC = "obstetric"  # 产科医疗辅助
     ESCALATION = "escalation" # 人工升级与交接
 
 
@@ -616,6 +618,42 @@ class BillingAgent(BaseAgent):
         return tools
 
 
+class ObstetricAgent(BaseAgent):
+    agent_type = AgentType.OBSTETRIC
+    profile = AgentProfile(
+        role="产科健康教育与风险分诊",
+        mission="结合孕周、症状、生命体征和知识库资料进行风险分层，提供就医准备与健康教育，不替代医生诊断。",
+        workflow=("确认孕周或产后天数", "识别红旗症状", "检索临床知识", "给出风险分层与行动建议", "说明安全边界"),
+        input_contract=("孕周或产后天数", "症状及持续时间", "胎动与阴道出血/流水情况", "生命体征", "产检报告与知识库上下文"),
+        output_contract=("风险结论", "现在怎么做", "判断依据与缺失信息", "需要升级就医的变化", "非诊断声明"),
+        handoff_conditions=("出现产科红旗症状", "需要诊断、处方或调整用药", "检查结果异常且无法排除高风险"),
+        tool_scope=("search_knowledge_base", "assess_obstetric_context"),
+        temperature=0.1,
+        max_tokens=1200,
+    )
+    system_prompt = (
+        "你是安孕智护产科医疗辅助助手。只提供健康教育、报告指标释义和辅助分诊，不做确定诊断、不开处方、"
+        "不建议用户自行开始停用或调整药物。先给风险分层和行动建议，再解释依据；信息不足时只询问最少必要字段。"
+    )
+
+    def _build_role_packet(self, req: Request) -> str:
+        packet = json.loads(super()._build_role_packet(req))
+        packet["obstetric_context"] = {
+            "gestational_age": req.entities.get("gestational_age", []),
+            "postpartum_day": req.entities.get("postpartum_day", []),
+            "symptoms": req.entities.get("symptom", []),
+            "blood_pressure": req.entities.get("blood_pressure", []),
+            "temperature": req.entities.get("temperature", []),
+            "risk_boundary": "不得下诊断或开药；红旗症状必须立即升级就医",
+        }
+        return json.dumps(packet, ensure_ascii=False)
+
+    def get_tools(self) -> Dict[str, AgentToolSpec]:
+        tools = super().get_tools()
+        tools.update(obstetric_tools())
+        return tools
+
+
 class EscalationAgent(BaseAgent):
     """人工升级节点。
 
@@ -648,13 +686,21 @@ class EscalationAgent(BaseAgent):
         intent = req.intent.value if req.intent else "unknown"
         urgency = req.urgency.name if req.urgency else "UNKNOWN"
         entities = json.dumps(req.entities or {}, ensure_ascii=False)
-        content = (
+        if req.intent == IntentCategory.EMERGENCY:
+            content = (
+                "这可能是产科急症，请立即拨打 120 或尽快前往有产科急诊能力的医院。"
+                "如有意识异常、抽搐、大量出血、呼吸困难或剧烈腹痛，不要自行驾车，尽量由家人陪同。\n\n"
+                f"已记录信息：{entities}\n"
+                "携带产检资料和正在使用的药物清单；不要等待在线回复，也不要自行服药或处理。"
+            )
+        else:
+            content = (
             "这个问题需要人工升级处理，以下信息可交给人工客服继续核验。\n\n"
             f"升级原因：意图={intent}，紧急度={urgency}\n"
             f"已记录信息：{entities}\n"
             "目前系统尚未接入人工工单队列，请通过现有客服渠道联系人工。"
             "请不要发送密码、短信验证码或完整支付凭证。"
-        )
+            )
         ms = (time.monotonic() - t0) * 1000
         self.stats.success += 1
         self.stats.total_ms += ms
@@ -750,6 +796,12 @@ class AgentOrchestrator:
         IntentCategory.PAYMENT_ISSUE: AgentType.BILLING,
         IntentCategory.ACCOUNT:    AgentType.BILLING,
         IntentCategory.ACCOUNT_SECURITY: AgentType.BILLING,
+        IntentCategory.OBSTETRIC: AgentType.OBSTETRIC,
+        IntentCategory.SYMPTOM_QUERY: AgentType.OBSTETRIC,
+        IntentCategory.MEDICATION_QUERY: AgentType.OBSTETRIC,
+        IntentCategory.APPOINTMENT: AgentType.OBSTETRIC,
+        IntentCategory.REPORT_QUERY: AgentType.OBSTETRIC,
+        IntentCategory.EMERGENCY: AgentType.ESCALATION,
         IntentCategory.ESCALATION: AgentType.ESCALATION,
         IntentCategory.HUMAN_HANDOFF: AgentType.ESCALATION,
         # 其余意图 → GENERAL（默认）
@@ -783,6 +835,7 @@ class AgentOrchestrator:
             AgentType.GENERAL: [self._make_agent(GeneralAgent, client, model, skill_manager)],
             AgentType.TECHNICAL: [self._make_agent(TechnicalAgent, client, model, skill_manager)],
             AgentType.BILLING: [self._make_agent(BillingAgent, client, model, skill_manager)],
+            AgentType.OBSTETRIC: [self._make_agent(ObstetricAgent, client, model, skill_manager)],
             AgentType.ESCALATION: [self._make_agent(EscalationAgent, client, model, skill_manager)],
         }
         self.set_shared_tools(build_shared_rag_tools(rag_tool_manager))
@@ -1028,7 +1081,7 @@ class AgentOrchestrator:
         scores = self._domain_scores(req)
         degraded_agents = {
             agent_type
-            for agent_type in (AgentType.TECHNICAL, AgentType.BILLING)
+            for agent_type in (AgentType.TECHNICAL, AgentType.BILLING, AgentType.OBSTETRIC)
             if scores.get(agent_type, 0.0) > 0 and self._monitor_degraded(agent_type)
         }
         available_scores = {
@@ -1081,6 +1134,7 @@ class AgentOrchestrator:
             AgentType.GENERAL: 0.1,
             AgentType.TECHNICAL: 0.0,
             AgentType.BILLING: 0.0,
+            AgentType.OBSTETRIC: 0.0,
         }
 
         if req.intent in (
@@ -1112,17 +1166,29 @@ class AgentOrchestrator:
         ):
             scores[AgentType.BILLING] += 0.75
 
+        if req.intent in (
+            IntentCategory.OBSTETRIC,
+            IntentCategory.SYMPTOM_QUERY,
+            IntentCategory.MEDICATION_QUERY,
+            IntentCategory.APPOINTMENT,
+            IntentCategory.REPORT_QUERY,
+        ):
+            scores[AgentType.OBSTETRIC] += 0.8
+
         technical_kws = ["崩溃", "报错", "error", "crash", "无法登录", "登录失败", "500", "401", "验证码"]
         billing_kws = ["退款", "退货", "扣款", "发票", "账单", "支付", "订阅", "refund", "invoice", "多扣"]
         general_kws = ["订单", "物流", "快递", "配送", "会员", "积分", "咨询", "帮助"]
+        obstetric_kws = ["怀孕", "孕期", "孕周", "孕妇", "产科", "产检", "胎动", "胎心", "宫缩", "见红", "破水", "分娩", "产后", "恶露", "哺乳", "nt", "唐筛", "无创", "b超", "糖耐"]
 
         technical_hits = sum(1 for kw in technical_kws if kw in msg)
         billing_hits = sum(1 for kw in billing_kws if kw in msg)
         general_hits = sum(1 for kw in general_kws if kw in msg)
+        obstetric_hits = sum(1 for kw in obstetric_kws if kw in msg)
 
         scores[AgentType.TECHNICAL] += min(0.45, technical_hits * 0.18)
         scores[AgentType.BILLING] += min(0.45, billing_hits * 0.18)
         scores[AgentType.GENERAL] += min(0.35, general_hits * 0.12)
+        scores[AgentType.OBSTETRIC] += min(0.55, obstetric_hits * 0.16)
 
         entities = req.entities or {}
         if entities.get("error_code"):
@@ -1131,6 +1197,8 @@ class AgentOrchestrator:
             scores[AgentType.BILLING] += 0.15
         if entities.get("order_id"):
             scores[AgentType.GENERAL] += 0.1
+        if entities.get("gestational_age") or entities.get("postpartum_day") or entities.get("symptom"):
+            scores[AgentType.OBSTETRIC] += 0.2
 
         return {agent_type: round(score, 3) for agent_type, score in scores.items()}
 
@@ -1164,6 +1232,7 @@ class AgentOrchestrator:
 
         technical_kws = ["崩溃", "报错", "error", "crash", "无法登录", "登录失败", "500", "401"]
         billing_kws = ["退款", "扣款", "发票", "账单", "支付", "订阅", "refund", "invoice"]
+        obstetric_kws = ["怀孕", "孕期", "孕周", "孕妇", "产科", "产检", "胎动", "宫缩", "见红", "破水", "分娩", "产后", "恶露", "哺乳"]
 
         if req.intent in (
             IntentCategory.TECHNICAL,
@@ -1180,6 +1249,11 @@ class AgentOrchestrator:
             IntentCategory.PAYMENT_ISSUE,
         ) or any(kw in msg for kw in billing_kws):
             targets.append(AgentType.BILLING)
+        if req.intent in (
+            IntentCategory.OBSTETRIC, IntentCategory.SYMPTOM_QUERY, IntentCategory.MEDICATION_QUERY,
+            IntentCategory.APPOINTMENT, IntentCategory.REPORT_QUERY,
+        ) or any(kw in msg for kw in obstetric_kws):
+            targets.append(AgentType.OBSTETRIC)
 
         # 保持顺序去重，并只返回当前有实例的 Agent 类型。
         deduped = list(dict.fromkeys(targets))
@@ -1203,7 +1277,7 @@ class AgentOrchestrator:
         agents = self._pool.get(agent_type, [])
         if not agents:
             return None
-        eligible = [a for a in agents if agent_type not in (AgentType.TECHNICAL, AgentType.BILLING) or a.stats.available()]
+        eligible = [a for a in agents if agent_type not in (AgentType.TECHNICAL, AgentType.BILLING, AgentType.OBSTETRIC) or a.stats.available()]
         return max(eligible, key=lambda a: a.stats.routing_score()) if eligible else None
 
     def _monitor_degraded(self, agent_type: AgentType) -> bool:

@@ -47,6 +47,12 @@ class IntentCategory(Enum):
     TECHNICAL_LOGIN = "technical_login"  # 登录认证故障
     TECHNICAL_CRASH = "technical_crash"  # 崩溃/错误码
     HUMAN_HANDOFF = "human_handoff"      # 转人工
+    OBSTETRIC = "obstetric"              # 孕产综合咨询
+    SYMPTOM_QUERY = "symptom_query"      # 孕产症状咨询
+    MEDICATION_QUERY = "medication_query" # 孕期/哺乳期用药
+    APPOINTMENT = "appointment"          # 产检预约与就诊引导
+    REPORT_QUERY = "report_query"        # 产检报告解读
+    EMERGENCY = "emergency"              # 产科急症红旗
     OTHER      = "other"
 
 
@@ -90,6 +96,12 @@ _TEMPLATES: Dict[IntentCategory, List[str]] = {
     IntentCategory.TECHNICAL_LOGIN: ["登录一直报401", "验证码收不到", "无法登录账号"],
     IntentCategory.TECHNICAL_CRASH: ["应用一直崩溃", "页面报500错误", "系统闪退"],
     IntentCategory.HUMAN_HANDOFF: ["转人工客服", "我要找人工", "请升级处理"],
+    IntentCategory.OBSTETRIC: ["孕24周需要注意什么？", "预产期怎么计算？", "孕期饮食要注意什么？"],
+    IntentCategory.SYMPTOM_QUERY: ["孕晚期肚子发紧正常吗？", "产后恶露多久干净？", "孕吐严重怎么办？"],
+    IntentCategory.MEDICATION_QUERY: ["怀孕后感冒药还能吃吗？", "哺乳期可以用这个药吗？", "叶酸需要吃到什么时候？"],
+    IntentCategory.APPOINTMENT: ["第一次产检什么时候做？", "怎么预约产科门诊？", "糖耐需要空腹吗？"],
+    IntentCategory.REPORT_QUERY: ["帮我看看这份产检报告", "NT 数值是什么意思？", "B超提示胎盘低置怎么办？"],
+    IntentCategory.EMERGENCY: ["孕35周胎动明显减少", "怀孕后阴道大量出血", "孕妇抽搐并且意识不清"],
 }
 
 _SPECIFIC_INTENTS = {
@@ -102,6 +114,11 @@ _SPECIFIC_INTENTS = {
     IntentCategory.TECHNICAL_LOGIN,
     IntentCategory.TECHNICAL_CRASH,
     IntentCategory.HUMAN_HANDOFF,
+    IntentCategory.SYMPTOM_QUERY,
+    IntentCategory.MEDICATION_QUERY,
+    IntentCategory.APPOINTMENT,
+    IntentCategory.REPORT_QUERY,
+    IntentCategory.EMERGENCY,
 }
 
 _GENERIC_INTENTS = {
@@ -110,6 +127,7 @@ _GENERIC_INTENTS = {
     IntentCategory.TECHNICAL,
     IntentCategory.ACCOUNT,
     IntentCategory.ESCALATION,
+    IntentCategory.OBSTETRIC,
 }
 
 _INTENT_GROUPS: Dict[IntentCategory, IntentCategory] = {
@@ -122,6 +140,11 @@ _INTENT_GROUPS: Dict[IntentCategory, IntentCategory] = {
     IntentCategory.TECHNICAL_LOGIN: IntentCategory.TECHNICAL,
     IntentCategory.TECHNICAL_CRASH: IntentCategory.TECHNICAL,
     IntentCategory.HUMAN_HANDOFF: IntentCategory.ESCALATION,
+    IntentCategory.SYMPTOM_QUERY: IntentCategory.OBSTETRIC,
+    IntentCategory.MEDICATION_QUERY: IntentCategory.OBSTETRIC,
+    IntentCategory.APPOINTMENT: IntentCategory.OBSTETRIC,
+    IntentCategory.REPORT_QUERY: IntentCategory.OBSTETRIC,
+    IntentCategory.EMERGENCY: IntentCategory.OBSTETRIC,
 }
 
 # 紧急关键词
@@ -337,7 +360,13 @@ class IntentRecognizer:
     def _pattern_recognize(self, message: str) -> Dict[str, Any]:
         """策略 3：关键词模式匹配（同步，零延迟兜底）。"""
         msg = message.lower()
+        if self._is_obstetric_emergency(msg):
+            return {"intent": IntentCategory.EMERGENCY, "confidence": 1.0}
         specific_patterns = {
+            IntentCategory.REPORT_QUERY: ["产检报告", "检查报告", "nt值", "nt " , "唐筛", "无创", "四维", "b超", "超声", "胎盘低置"],
+            IntentCategory.MEDICATION_QUERY: ["孕期用药", "哺乳期用药", "能吃这个药", "可以吃药", "感冒药", "抗生素", "保胎药", "叶酸"],
+            IntentCategory.APPOINTMENT: ["预约产科", "预约产检", "挂产科", "第一次产检", "什么时候产检", "建档", "糖耐"],
+            IntentCategory.SYMPTOM_QUERY: ["孕吐", "肚子发紧", "腹痛", "宫缩", "见红", "胎动", "恶露", "水肿", "头痛", "发热"],
             IntentCategory.HUMAN_HANDOFF: ["转人工", "人工客服", "找人工"],
             IntentCategory.ORDER_STATUS: ["订单状态", "发货了吗", "处理到哪", "order status"],
             IntentCategory.LOGISTICS: ["物流", "快递", "配送", "运单", "delivery", "shipping"],
@@ -349,6 +378,7 @@ class IntentRecognizer:
             IntentCategory.TECHNICAL_CRASH: ["崩溃", "闪退", "500", "报错", "crash"],
         }
         generic_patterns = {
+            IntentCategory.OBSTETRIC: ["怀孕", "孕期", "孕周", "孕妇", "产科", "产检", "胎儿", "预产期", "分娩", "产后", "哺乳"],
             IntentCategory.ESCALATION: ["投诉", "经理", "supervisor"],
             IntentCategory.COMPLAINT:  ["太差", "糟糕", "horrible", "等了很久"],
             IntentCategory.QUERY:      ["?", "？", "怎么", "什么", "status"],
@@ -382,6 +412,9 @@ class IntentRecognizer:
             "embedding": float(emb.get("confidence", 0.0) or 0.0),
             "pattern": float(pat.get("confidence", 0.0) or 0.0),
         }
+        if pat.get("intent") == IntentCategory.EMERGENCY:
+            source_scores["safety_override"] = 1.0
+            return IntentCategory.EMERGENCY, 1.0, source_scores
         if llm.get("failed"):
             if emb.get("intent") != IntentCategory.OTHER and emb.get("confidence", 0.0) > 0:
                 return emb["intent"], source_scores["embedding"], source_scores
@@ -425,6 +458,12 @@ class IntentRecognizer:
     def _extract_entities(self, message: str) -> Dict[str, List[str]]:
         """用规则提取高价值实体，避免每次识别都额外调用 LLM。"""
         message = self._clean_text(message)
+        symptoms = [
+            symptom for symptom in ("阴道出血", "流水", "破水", "腹痛", "宫缩", "见红", "胎动减少",
+                                    "胎动消失", "头痛", "眼花", "水肿", "发热", "呕吐", "呼吸困难",
+                                    "胸痛", "抽搐", "晕厥", "恶露")
+            if symptom in message
+        ]
         return {
             "order_id": self._unique(re.findall(r"(?:订单号?|order(?:_id)?|#)\s*[:：#]?\s*([A-Za-z0-9_-]{4,32})", message, re.I)),
             "product": [],
@@ -434,6 +473,11 @@ class IntentRecognizer:
                 re.findall(r"(?:error(?:_code)?|错误码|状态码|http)\s*[:：#]?\s*([45]\d{2})\b", message, re.I)
                 + re.findall(r"\b([45]\d{2})\b", message)
             ),
+            "gestational_age": self._unique(re.findall(r"((?:孕|怀孕)\s*\d{1,2}\s*(?:周|w)(?:\s*[+＋]\s*\d)?)", message, re.I)),
+            "postpartum_day": self._unique(re.findall(r"产后\s*(\d{1,3})\s*(?:天|日|周)", message)),
+            "blood_pressure": self._unique(re.findall(r"(?:血压)?\s*(\d{2,3}\s*/\s*\d{2,3})\s*(?:mmhg)?", message, re.I)),
+            "temperature": self._unique(re.findall(r"(?:体温)?\s*(\d{2}(?:\.\d)?)\s*(?:℃|度)", message)),
+            "symptom": self._unique(symptoms),
         }
 
     # ── 辅助 ──────────────────────────────────────────────────────────────────
@@ -458,6 +502,8 @@ class IntentRecognizer:
         return vec
 
     def _urgency(self, message: str, intent: IntentCategory) -> UrgencyLevel:
+        if intent == IntentCategory.EMERGENCY or self._is_obstetric_emergency(message):
+            return UrgencyLevel.CRITICAL
         msg = message.lower()
         msg = re.sub(r"(?:不(?:是|用|需要)?|无需|无须|非|并不|没那么|暂不)\s*(?:紧急|立刻|马上|尽快|快点)", "", msg)
         msg = re.sub(r"\b(?:not|isn't|is not|no)\s+(?:an?\s+)?(?:emergency|urgent|asap|now)\b", "", msg)
@@ -469,6 +515,26 @@ class IntentRecognizer:
         if intent == IntentCategory.COMPLAINT:
             return UrgencyLevel.MEDIUM
         return UrgencyLevel.LOW
+
+    @staticmethod
+    def _is_obstetric_emergency(message: str) -> bool:
+        """确定性识别产科红旗；不依赖 LLM，且过滤常见否定表达。"""
+        msg = (message or "").lower()
+        red_flags = (
+            "阴道大量出血", "出血不止", "剧烈腹痛", "胎动明显减少", "胎动消失",
+            "感觉不到胎动", "完全没有胎动", "抽搐", "意识不清", "意识丧失",
+            "昏厥", "呼吸困难", "喘不上气", "胸痛", "咯血", "口唇发紫",
+            "破水", "羊水流出", "液体持续流出", "严重持续头痛", "视物模糊",
+            "频繁呕吐无法进水", "严重脱水", "症状快速恶化", "规律宫缩",
+            "脐带脱出", "胎儿部分脱出",
+        )
+        for flag in red_flags:
+            if re.search(rf"(?:没有|无|未出现|不是|并未)\s*{re.escape(flag)}", msg):
+                continue
+            if flag in msg:
+                return True
+        pressure = re.search(r"(?:血压)?\s*(\d{2,3})\s*/\s*(\d{2,3})", msg)
+        return bool(pressure and (int(pressure.group(1)) >= 160 or int(pressure.group(2)) >= 110))
 
     def _cache_key(self, message: str, history: Optional[List[Dict[str, str]]] = None) -> str:
         payload = {"message": self._clean_text(message)}
