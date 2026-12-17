@@ -19,7 +19,10 @@ import os
 import threading
 from typing import Any, Dict, List, Optional
 
-import chromadb
+try:
+    import chromadb
+except ModuleNotFoundError:  # OpenSearch-only deployment does not need the Chroma client.
+    chromadb = None
 
 logger = logging.getLogger(__name__)
 
@@ -34,48 +37,76 @@ class KnowledgeBase:
     """
 
     COLLECTION_NAME = "knowledge_base"
+    OPENSEARCH_INDEX = os.getenv("OPENSEARCH_INDEX", "echomind-knowledge-v4")
+    VECTOR_DIMENSION = int(os.getenv("OPENSEARCH_VECTOR_DIMENSION", "384"))
+    RRF_K = 60
+    RRF_BM25_WEIGHT = 1.0
+    RRF_VECTOR_WEIGHT = 1.0
+    RRF_CANDIDATE_MULTIPLIER = 4
 
     def __init__(
         self,
         chroma_host: str = "localhost",
         chroma_port: int = 8000,
         chroma_path: str = "./data/chroma",
+        opensearch_url: Optional[str] = None,
     ):
-        # 优先连接独立 ChromaDB 服务；默认 embedding_function 在客户端生成向量。
+        # 优先连接 OpenSearch；仅在需要迁移旧知识或本地降级时连接 ChromaDB。
         self._write_lock = threading.RLock()
-        self._use_server = False
+        self._opensearch = None
+        endpoint = opensearch_url or os.getenv("OPENSEARCH_URL", "http://localhost:9200")
+        required = os.getenv("ECHOMIND_ENV", "development").lower() == "production"
         try:
-            # HttpClient 默认也会初始化 ChromaDB telemetry；显式关闭避免 posthog 兼容性错误日志。
-            self._client = chromadb.HttpClient(
-                host=chroma_host,
-                port=chroma_port,
-                settings=chromadb.Settings(anonymized_telemetry=False),
-            )
-            self._client.heartbeat()
-            self._use_server = True
-            logger.info(f"知识库 ChromaDB 已连接: {chroma_host}:{chroma_port}")
+            from opensearchpy import OpenSearch
+            self._opensearch = OpenSearch(hosts=[endpoint], timeout=5, use_ssl=endpoint.startswith("https://"),
+                                          verify_certs=endpoint.startswith("https://"))
+            if not self._opensearch.ping():
+                raise ConnectionError("OpenSearch ping failed")
+            self._ensure_opensearch_index()
+            logger.info("知识库 OpenSearch 已连接: %s", endpoint)
         except Exception as ex:
-            if os.getenv("ECHOMIND_ENV", "development").lower() == "production":
-                raise RuntimeError("生产环境知识库 ChromaDB 不可用，禁止切换到本地库") from ex
-            logger.info(f"知识库 ChromaDB 服务不可用，使用本地模式: {chroma_path}")
-            self._client = chromadb.PersistentClient(
-                path=chroma_path,
-                settings=chromadb.Settings(anonymized_telemetry=False),
-            )
+            if required:
+                raise RuntimeError("生产环境知识库 OpenSearch 不可用") from ex
+            logger.warning("OpenSearch 不可用，知识库检索暂时回退到旧 ChromaDB 数据: %s", type(ex).__name__)
+            self._opensearch = None
 
-        # 不传 embedding_function 时使用 ChromaDB 客户端默认模型；
-        # Docker 已预下载模型，本地运行首次使用可能触发下载。
-        self._collection = self._client.get_or_create_collection(
-            name=self.COLLECTION_NAME,
-            metadata={"description": "EchoMind RAG 知识库"},
-        )
+        self._client = None
+        self._collection = None
+        self._embedding_function = None
+        if self._opensearch is not None:
+            self._embedding_function = self._default_embedding_function()
+            if os.getenv("OPENSEARCH_MIGRATE_FROM_CHROMA", "true").lower() in {"1", "true", "yes"}:
+                try:
+                    self._connect_legacy_chroma(chroma_host, chroma_port, chroma_path)
+                    self._migrate_chroma_documents()
+                except Exception as ex:
+                    logger.warning("迁移旧 Chroma 知识失败，继续使用 OpenSearch: %s", type(ex).__name__)
+        else:
+            self._connect_legacy_chroma(chroma_host, chroma_port, chroma_path)
+            self._embedding_function = self._collection._embedding_function
 
-        # 如果知识库为空，导入默认文档
+        # 如果 OpenSearch 知识索引为空，导入默认文档。
         seed_demo = os.getenv("ECHOMIND_SEED_DEMO_DOCS", "true").lower() in {"1", "true", "yes"}
-        if os.getenv("ECHOMIND_ENV", "development").lower() != "production" and seed_demo and self._collection.count() == 0:
+        if os.getenv("ECHOMIND_ENV", "development").lower() != "production" and seed_demo and self.doc_count == 0:
             self._load_default_docs()
 
     # ── 文档管理 ──────────────────────────────────────────────────────────────
+
+    def _connect_legacy_chroma(self, host: str, port: int, path: str) -> None:
+        if chromadb is None:
+            raise RuntimeError("ChromaDB package is required to migrate or use the legacy knowledge store")
+        try:
+            self._client = chromadb.HttpClient(host=host, port=port,
+                settings=chromadb.Settings(anonymized_telemetry=False))
+            self._client.heartbeat()
+            self._use_server = True
+        except Exception:
+            self._client = chromadb.PersistentClient(path=path,
+                settings=chromadb.Settings(anonymized_telemetry=False))
+            self._use_server = False
+        self._collection = self._client.get_or_create_collection(
+            name=self.COLLECTION_NAME, metadata={"description": "EchoMind legacy RAG migration source"})
+
 
     def add_documents(self, documents: List[Dict[str, str]]) -> int:
         """
@@ -85,6 +116,8 @@ class KnowledgeBase:
         长文档会自动切片（每片 500 字）。
         """
         # 相同文档身份在同一批次只采用最后一个版本，避免重复 ID。
+        if self._opensearch is None and self._collection is None:
+            raise RuntimeError("知识库检索存储不可用")
         prepared = {}
         for doc in documents:
             title, content = doc.get("title", ""), doc.get("content", "")
@@ -107,29 +140,30 @@ class KnowledgeBase:
                 chunks = self._chunk_text(content, chunk_size=500)
                 version = hashlib.sha256(content.encode()).hexdigest()
                 ids = [f"{document_id}:{i}" for i in range(len(chunks))]
-                existing = self._collection.get(where={"document_id": document_id}, include=["metadatas"])
-                old_ids = set(existing["ids"])
-                # 仅迁移归属可验证的旧身份；旧显式 ID 与 title: 前缀冲突时保留旧记录供核验。
-                kind, value = json.loads(identity)
-                legacy_identity = value if explicit else f"title:{title}"
-                if not explicit or not value.startswith("title:"):
-                    legacy_id = hashlib.sha256(legacy_identity.encode()).hexdigest()
-                    previous = self._collection.get(where={"document_id": legacy_id}, include=["metadatas"])
-                    old_ids.update(i for i, meta in zip(previous["ids"], previous["metadatas"])
-                                   if (meta or {}).get("title") == title)
-                if not explicit:
-                    # 兼容旧版只有 title/chunk_index 元数据的片段。
-                    legacy = self._collection.get(where={"title": title}, include=["metadatas"])
-                    old_ids.update(i for i, meta in zip(legacy["ids"], legacy["metadatas"])
-                                   if not (meta or {}).get("document_id"))
-                self._collection.upsert(ids=ids, documents=chunks, metadatas=[
-                    {"title": title, "document_id": document_id, "version": version,
-                     "chunk_index": i, "total_chunks": len(chunks)} for i in range(len(chunks))
-                ])
-                stale = old_ids - set(ids)
-                if stale:
-                    self._collection.delete(ids=list(stale))
                 count += len(chunks)
+                if self._opensearch is not None:
+                    self._sync_opensearch_document(document_id, title, version, chunks)
+                elif self._collection is not None:
+                    existing = self._collection.get(where={"document_id": document_id}, include=["metadatas"])
+                    old_ids = set(existing["ids"])
+                    kind, value = json.loads(identity)
+                    legacy_identity = value if explicit else f"title:{title}"
+                    if not explicit or not value.startswith("title:"):
+                        legacy_id = hashlib.sha256(legacy_identity.encode()).hexdigest()
+                        previous = self._collection.get(where={"document_id": legacy_id}, include=["metadatas"])
+                        old_ids.update(i for i, meta in zip(previous["ids"], previous["metadatas"])
+                                       if (meta or {}).get("title") == title)
+                    if not explicit:
+                        legacy = self._collection.get(where={"title": title}, include=["metadatas"])
+                        old_ids.update(i for i, meta in zip(legacy["ids"], legacy["metadatas"])
+                                       if not (meta or {}).get("document_id"))
+                    self._collection.upsert(ids=ids, documents=chunks, metadatas=[
+                        {"title": title, "document_id": document_id, "version": version,
+                         "chunk_index": i, "total_chunks": len(chunks)} for i in range(len(chunks))
+                    ])
+                    stale = old_ids - set(ids)
+                    if stale:
+                        self._collection.delete(ids=list(stale))
         logger.info("知识库写入 %s 个文档片段", count)
         return count
 
@@ -138,38 +172,157 @@ class KnowledgeBase:
         return await asyncio.to_thread(self.add_documents, documents)
 
     def search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
-        """
-        语义检索：根据 query 返回最相关的文档片段。
-
-        ChromaDB 内部自动将 query 转为向量，与存储的文档向量做余弦相似度匹配。
-        """
+        """OpenSearch BM25 与 kNN 向量候选通过 RRF 融合后返回。"""
         if type(top_k) is not int or not 1 <= top_k <= 20:
             raise ValueError("top_k 必须是 1–20 的整数")
+        query = query.strip() if isinstance(query, str) else ""
+        if not query:
+            return []
+        candidate_k = min(max(top_k * self.RRF_CANDIDATE_MULTIPLIER, 20), 100)
+        bm25_ranked = []
+        if self._opensearch is not None:
+            try:
+                bm25_ranked = self._opensearch_search(query, candidate_k)
+            except Exception as exc:
+                logger.warning("OpenSearch BM25 查询失败，尝试向量降级: %s", type(exc).__name__)
+        vector_ranked = []
+        vector_error = None
+        if self._opensearch is not None:
+            try:
+                vector_ranked = self._opensearch_vector_search(query, candidate_k)
+            except Exception as exc:
+                vector_error = exc
+                logger.warning("OpenSearch kNN 召回失败，尝试 BM25 降级: %s", type(exc).__name__)
+        elif self._collection is not None:
+            try:
+                count = self._collection.count()
+                if count:
+                    results = self._collection.query(query_texts=[query], n_results=min(candidate_k, count))
+                    vector_ranked = [{"title": meta.get("title", ""), "content": doc,
+                        "chunk": meta.get("chunk_index", 0), "document_id": meta.get("document_id", ""),
+                        "version": meta.get("version", ""), "score": round(1.0-dist, 4), "_id": chunk_id}
+                        for chunk_id, doc, meta, dist in zip(results["ids"][0], results["documents"][0],
+                            results["metadatas"][0], results["distances"][0])]
+            except Exception as exc:
+                vector_error = exc
+
+        if not bm25_ranked and not vector_ranked and self._opensearch is not None and not vector_error:
+            raise RuntimeError("OpenSearch 与 ChromaDB 均未返回可用检索结果")
+
+        if not bm25_ranked and not vector_ranked:
+            if vector_error:
+                raise vector_error
+            return []
+
+        fused: Dict[str, float] = {}
+        items_by_id: Dict[str, Dict[str, Any]] = {}
+        for weight, ranked in ((self.RRF_BM25_WEIGHT, bm25_ranked),
+                               (self.RRF_VECTOR_WEIGHT, vector_ranked)):
+            for rank, item in enumerate(ranked, start=1):
+                chunk_id = item["_id"]
+                fused[chunk_id] = fused.get(chunk_id, 0.0) + weight / (self.RRF_K + rank)
+                items_by_id.setdefault(chunk_id, item)
+        ordered = sorted(fused, key=lambda chunk_id: (-fused[chunk_id], chunk_id))[:top_k]
+        retrieval_method = ("opensearch_bm25+vector_rrf" if vector_ranked and bm25_ranked else
+                            ("opensearch_knn" if self._opensearch and vector_ranked else
+                             ("opensearch_bm25_fallback" if bm25_ranked else "vector")))
+        return [{**{k: v for k, v in items_by_id[chunk_id].items() if k != "_id"},
+                 "score": round(fused[chunk_id], 6),
+                 "retrieval_method": retrieval_method}
+                for chunk_id in ordered]
+
+    def _ensure_opensearch_index(self) -> None:
+        if self._opensearch.indices.exists(index=self.OPENSEARCH_INDEX):
+            return
+        body = {"settings": {"index": {"knn": True, "knn.algo_param.ef_search": 100},
+            "analysis": {"tokenizer": {
+            "cjk_ngram_tokenizer": {"type": "ngram", "min_gram": 2, "max_gram": 3,
+                "token_chars": ["letter", "digit"]}}, "analyzer": {
+            "cjk_ngram_analyzer": {"type": "custom", "tokenizer": "cjk_ngram_tokenizer",
+                "filter": ["lowercase"]}, "cjk_ngram_search": {"type": "custom",
+                "tokenizer": "standard", "filter": ["lowercase", "cjk_bigram"]}},
+            "filter": {"cjk_bigram": {"type": "cjk_bigram", "ignored_scripts": []}}}},
+            "mappings": {"properties": {
+            "title": {"type": "text", "fields": {"cjk": {"type": "text", "analyzer": "cjk_ngram_analyzer", "search_analyzer": "cjk_ngram_search"}}},
+            "content": {"type": "text", "fields": {"cjk": {"type": "text", "analyzer": "cjk_ngram_analyzer", "search_analyzer": "cjk_ngram_search"}}},
+            "document_id": {"type": "keyword"}, "version": {"type": "keyword"},
+            "chunk": {"type": "integer"},
+            "embedding": {"type": "knn_vector", "dimension": self.VECTOR_DIMENSION, "method": {
+                "name": "hnsw", "engine": "lucene", "space_type": "cosinesimil"}},
+        }}}
+        self._opensearch.indices.create(index=self.OPENSEARCH_INDEX, body=body)
+
+    def _ensure_embedding_function(self) -> None:
+        if self._embedding_function is None:
+            self._embedding_function = self._default_embedding_function()
+
+    @staticmethod
+    def _default_embedding_function():
+        if chromadb is None:
+            raise RuntimeError("ChromaDB package is required for the default embedding function")
+        return chromadb.utils.embedding_functions.DefaultEmbeddingFunction()
+
+    def _sync_opensearch_document(self, document_id: str, title: str, version: str, chunks: List[str]) -> None:
+        query = {"query": {"term": {"document_id": document_id}}}
+        self._opensearch.delete_by_query(index=self.OPENSEARCH_INDEX, body=query, refresh=True, conflicts="proceed")
+        embeddings = self._embedding_function(chunks)
+        for offset in range(0, len(chunks), 200):
+            operations = []
+            for index, content in enumerate(chunks[offset:offset + 200], start=offset):
+                chunk_id = f"{document_id}:{index}"
+                operations.extend([{"index": {"_index": self.OPENSEARCH_INDEX, "_id": chunk_id}},
+                                   {"title": title, "content": content, "document_id": document_id,
+                                    "version": version, "chunk": index,
+                                    "embedding": list(embeddings[index])}])
+            if operations:
+                response = self._opensearch.bulk(body=operations, refresh=True)
+                if response.get("errors"):
+                    raise RuntimeError("OpenSearch 批量索引失败")
+
+    def _opensearch_search(self, query: str, top_k: int) -> List[Dict[str, Any]]:
+        text_query = {"multi_match": {"query": query, "fields": ["title^2", "content"],
+            "type": "best_fields", "operator": "or"}}
+        cjk_query = {"multi_match": {"query": query, "fields": ["title.cjk^2", "content.cjk"],
+            "type": "best_fields", "operator": "or"}}
+        response = self._opensearch.search(index=self.OPENSEARCH_INDEX, size=top_k, body={"query": {
+            "bool": {"should": [text_query, cjk_query], "minimum_should_match": 1}}})
+        items = []
+        for hit in response.get("hits", {}).get("hits", []):
+            source = hit.get("_source", {})
+            items.append({"title": source.get("title", ""), "content": source.get("content", ""),
+                "chunk": source.get("chunk", 0), "document_id": source.get("document_id", ""),
+                "version": source.get("version", ""), "score": hit.get("_score", 0), "_id": hit.get("_id")})
+        return items
+
+    def _opensearch_vector_search(self, query: str, top_k: int) -> List[Dict[str, Any]]:
+        vector = list(self._embedding_function([query])[0])
+        response = self._opensearch.search(index=self.OPENSEARCH_INDEX, size=top_k, body={"query": {
+            "knn": {"embedding": {"vector": vector, "k": top_k}}}})
+        items = []
+        for hit in response.get("hits", {}).get("hits", []):
+            source = hit.get("_source", {})
+            items.append({"title": source.get("title", ""), "content": source.get("content", ""),
+                "chunk": source.get("chunk", 0), "document_id": source.get("document_id", ""),
+                "version": source.get("version", ""), "score": hit.get("_score", 0), "_id": hit.get("_id")})
+        return items
+
+    def _migrate_chroma_documents(self) -> None:
+        """启动时把旧知识集合补齐到 OpenSearch，便于无损切换召回存储。"""
         count = self._collection.count()
         if not count:
-            return []
-        results = self._collection.query(
-            query_texts=[query],
-            n_results=min(top_k, count),
-        )
-
-        items = []
-        if results["documents"] and results["documents"][0]:
-            for doc, meta, dist in zip(
-                results["documents"][0],
-                results["metadatas"][0],
-                results["distances"][0],
-            ):
-                items.append({
-                    "title":    meta.get("title", ""),
-                    "content":  doc,
-                    "score":    round(1.0 - dist, 4),  # ChromaDB 返回距离，转为相似度
-                    "chunk":    meta.get("chunk_index", 0),
-                    "document_id": meta.get("document_id", ""),
-                    "version": meta.get("version", ""),
-                })
-
-        return items
+            return
+        groups: Dict[str, Dict[str, Any]] = {}
+        batch = self._collection.get(include=["documents", "metadatas"])
+        for chunk_id, content, meta in zip(batch.get("ids", []), batch.get("documents", []),
+                                            batch.get("metadatas", [])):
+            meta = meta or {}
+            document_id = meta.get("document_id") or chunk_id.rsplit(":", 1)[0]
+            group = groups.setdefault(document_id, {"title": meta.get("title", ""),
+                "version": meta.get("version", ""), "chunks": {}})
+            group["chunks"][int(meta.get("chunk_index", 0))] = content
+        for document_id, group in groups.items():
+            chunks = [value for _, value in sorted(group["chunks"].items())]
+            self._sync_opensearch_document(document_id, group["title"], group["version"], chunks)
 
     async def search_async(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         """异步检索；ChromaDB 客户端为同步实现，因此放入线程池执行。"""
@@ -177,11 +330,13 @@ class KnowledgeBase:
 
     @property
     def doc_count(self) -> int:
-        return self._collection.count()
+        if self._opensearch is not None:
+            return int(self._opensearch.count(index=self.OPENSEARCH_INDEX).get("count", 0))
+        return self._collection.count() if self._collection is not None else 0
 
     async def doc_count_async(self) -> int:
         """异步获取文档片段数量。"""
-        return await asyncio.to_thread(self._collection.count)
+        return await asyncio.to_thread(lambda: self.doc_count)
 
     # ── MCP 工具 handler ─────────────────────────────────────────────────────
 

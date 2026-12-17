@@ -127,7 +127,7 @@ async def lifespan(app: FastAPI):
         model=cfg["model"],
     )
 
-    # MCP 工具管理器 + RAG 知识库（基于 ChromaDB 的真实检索）
+    # MCP 工具管理器 + RAG 知识库（OpenSearch BM25 + kNN）
     _tool_manager = MCPToolManager(
         api_key=cfg["api_key"],
         base_url=cfg.get("base_url"),
@@ -137,6 +137,7 @@ async def lifespan(app: FastAPI):
         chroma_host=os.getenv("CHROMA_HOST", "chromadb"),
         chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
         chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "/app/data/chroma"),
+        opensearch_url=os.getenv("OPENSEARCH_URL", "http://localhost:9200"),
     )
     logger.info(f"知识库已加载: {await kb.doc_count_async()} 个文档片段")
 
@@ -152,7 +153,7 @@ async def lifespan(app: FastAPI):
 
     _tool_manager.register(Tool(
         name="knowledge_search",
-        description="搜索知识库（基于 ChromaDB 向量检索）",
+        description="搜索知识库（OpenSearch BM25 与向量混合检索）",
         handler=kb.search_handler,
         schema={
             "type": "object",
@@ -818,7 +819,8 @@ async def _cli():
     manager = MCPToolManager(**cfg)
     kb = KnowledgeBase(chroma_host=os.getenv("CHROMA_HOST", "localhost"),
                        chroma_port=int(os.getenv("CHROMA_PORT", "8000")),
-                       chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "/tmp/chroma"))
+                       chroma_path=os.getenv("CHROMA_PERSIST_DIRECTORY", "/tmp/chroma"),
+                       opensearch_url=os.getenv("OPENSEARCH_URL", "http://localhost:9200"))
     manager.register(Tool(name="knowledge_search", description="本地知识库检索",
                           handler=kb.search_handler, schema={"type":"object", "properties":{
                               "query":{"type":"string"}, "top_k":{"type":"integer", "minimum":1}},

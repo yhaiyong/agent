@@ -187,6 +187,8 @@ docker compose --env-file ../EchoMind/.env up -d --build
 | `REDIS_URL` | 应用连接地址；根目录 Compose 根据 `REDIS_PASSWORD` 覆盖为容器网络地址。 |
 | `CHROMA_HOST` / `CHROMA_PORT` | Docker 使用 `chromadb:8000`；宿主机开发使用 `localhost:8001`。 |
 | `CHROMA_PERSIST_DIRECTORY` | development 无法连接远端 ChromaDB 时的本地存储路径；容器内为 `/app/data/chroma`。production 连接失败时中止启动。 |
+| `OPENSEARCH_URL` / `OPENSEARCH_INDEX` | Python RAG 的 BM25 与 kNN 统一索引；Compose 内默认 `http://opensearch:9200`，当前 mapping 版本为 v4。 |
+| `OPENSEARCH_MIGRATE_FROM_CHROMA` | 默认 `true`，启动时把旧 `knowledge_base` collection 迁移到 OpenSearch；核对完成后可关闭。 |
 | `ECHOMIND_SEED_DEMO_DOCS` | development 空库是否自动导入示例政策，默认 `true`；production 始终禁止自动导入。 |
 | `ECHOMIND_INTENT_TIMEOUT_S` / `ECHOMIND_LLM_TIMEOUT_S` / `ECHOMIND_COMPOSER_TIMEOUT_S` | 意图识别、Agent 每次模型请求和汇总模型请求的超时，默认 8 / 15 / 8 秒；均受聊天 50 秒总预算限制。 |
 | `PROFILE_UPDATE_MIN_INTERVAL_S` | 普通后台画像最短更新间隔，默认 60 秒；明确表达偏好时立即更新。设为 0 恢复逐轮更新。会话消息和业务字段仍每轮保存。 |
@@ -232,7 +234,10 @@ docker compose --env-file ../EchoMind/.env up -d --build --force-recreate echomi
 | 用途 | 模型与存储 |
 |---|---|
 | 三路意图识别中的向量匹配 | 默认本地字符 n-gram，可配置硅基流动 `BAAI/bge-m3`。 |
-| RAG 知识库及 ChromaDB 记忆检索 | 使用 ChromaDB 默认的本地 `all-MiniLM-L6-v2` 向量模型。 |
+| Python RAG 知识库 | OpenSearch BM25 + kNN，使用 ChromaDB 默认 `all-MiniLM-L6-v2` 生成 384 维向量；旧知识可启动迁移。 |
+| ChromaDB 长期记忆 | 情景记忆和用户画像仍使用 ChromaDB 默认本地向量模型。 |
+
+OpenSearch 混合检索已有真实 OpenSearch 2.19.0 冒烟联调，验证索引写入、BM25、kNN、RRF 与同文档更新；联调使用确定性测试向量，不等同于生产 embedding 的检索质量评测。
 
 本节只配置**意图识别的向量分支**，不会替换 RAG 模型，也不需要重建知识库。硅基流动的免费模型范围、账号权限和限流以[官方价格页](https://siliconflow.cn/pricing)为准；项目固定使用非 Pro 的 `BAAI/bge-m3`，不会自动切换到 `Pro/BAAI/bge-m3`。聊天及评测的 LLM 费用由对应服务商计算。
 

@@ -43,6 +43,29 @@ services:
       retries: 3
       start_period: 10s
 
+  # ── OpenSearch BM25 知识检索 ────────────────────────────────────────────────
+  opensearch:
+    image: opensearchproject/opensearch:2.19.1
+    container_name: echomind-opensearch
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=true
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_INITIAL_ADMIN_PASSWORD:-EchoMind-local-Only-2026!}
+    ports:
+      - "127.0.0.1:9200:9200"
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    restart: unless-stopped
+    networks:
+      - echomind-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
   # ── Prometheus 监控 ─────────────────────────────────────────────────────────
   prometheus:
     image: prom/prometheus:latest
@@ -82,6 +105,7 @@ services:
       # 容器内固定值，覆盖 .env 中的本地路径
       - REDIS_URL=redis://:${REDIS_PASSWORD:-echomind123}@redis:6379/0
       - CHROMA_PERSIST_DIRECTORY=/app/data/chroma
+      - OPENSEARCH_URL=http://opensearch:9200
       - EVAL_BASELINE_PATH=/app/data/eval/baseline.json
       - ECHOMIND_SKILLS_DIR=/app/skills
     volumes:
@@ -93,7 +117,7 @@ services:
     depends_on:
       redis:
         condition: service_healthy
-      chromadb:
+      opensearch:
         condition: service_healthy
     restart: unless-stopped
     networks:
@@ -141,5 +165,6 @@ networks:
 volumes:
   redis-data:
   chromadb-data:
+  opensearch-data:
   prometheus-data:
   nginx-logs:

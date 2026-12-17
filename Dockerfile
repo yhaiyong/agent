@@ -19,7 +19,7 @@ COPY requirements.txt .
 RUN pip install --upgrade pip && \
     pip install -r requirements.txt
 
-# 预下载 ChromaDB 内置的 ONNX embedding 模型（~79MB），避免运行时下载超时
+# 预下载知识库与记忆兼容使用的 ONNX embedding 模型（~79MB），用于 OpenSearch kNN 向量生成
 RUN python - <<'PY'
 import pathlib
 import shutil
